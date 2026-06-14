@@ -83,6 +83,49 @@ if ($existing -and -not $Force) {
     OK "old '$DistroName' unregistered"
 }
 
+# ---- 1b. interactive username + password ----
+# Default username = Windows username lower-cased, but let the user override.
+Write-Host ""
+Say "user setup"
+$usernameInput = Read-Host "Linux username [$Username]"
+if (-not [string]::IsNullOrWhiteSpace($usernameInput)) {
+    $Username = $usernameInput
+}
+# Cheap sanity: must start with a letter, only [a-z0-9_-] allowed, <= 32 chars.
+if ($Username -notmatch '^[a-z][a-z0-9_-]{0,31}$') {
+    Fail "Username '$Username' is invalid (lowercase letter start, then [a-z0-9_-], <=32 chars)"
+}
+
+# Prompt for a password (>= 8 chars; PAM rejects shorter). Same for root.
+function Read-PlaintextPassword([string]$prompt) {
+    while ($true) {
+        $sec1 = Read-Host -Prompt $prompt -AsSecureString
+        $sec2 = Read-Host -Prompt "  re-enter to confirm" -AsSecureString
+        $b1 = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec1)
+        $b2 = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec2)
+        try {
+            $p1 = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($b1)
+            $p2 = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($b2)
+        } finally {
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b1)
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b2)
+        }
+        if ($p1 -ne $p2) { Warn "passwords don't match; try again"; continue }
+        if ($p1.Length -lt 8) { Warn "password must be at least 8 chars; try again"; continue }
+        if ($p1 -match "[`r`n']") { Warn "password can't contain newlines or single quotes; try again"; continue }
+        return $p1
+    }
+}
+
+$UserPassword = Read-PlaintextPassword "Password for '$Username'"
+$useSamePw = Read-Host "Use the same password for root? (Y/n)"
+if ($useSamePw -eq 'n' -or $useSamePw -eq 'N') {
+    $RootPassword = Read-PlaintextPassword "Password for root"
+} else {
+    $RootPassword = $UserPassword
+}
+OK "credentials captured"
+
 # ---- 2. discover latest stage URL ----
 Say "discovering latest stage3-amd64-$StageProfile from distfiles.gentoo.org"
 $pointerUrl = "https://distfiles.gentoo.org/releases/amd64/autobuilds/latest-stage3-amd64-$StageProfile.txt"
@@ -112,22 +155,41 @@ $stageFile  = Join-Path $DownloadDir "stage3-amd64-$StageProfile.tar.xz"
 $digestFile = "$stageFile.DIGESTS"
 
 # ---- 4. download stage + digests ----
-Say "downloading stage tarball (~300 MB)"
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-Invoke-WebRequest -Uri $stageUrl -OutFile $stageFile -UseBasicParsing
-$sw.Stop()
-$mb = [math]::Round((Get-Item $stageFile).Length / 1MB, 1)
-$actualSize = (Get-Item $stageFile).Length
-if ($actualSize -ne [int64]$expectedSize) {
-    Fail "size mismatch: pointer says $expectedSize bytes, got $actualSize"
-}
-OK "downloaded $mb MB in $([math]::Round($sw.Elapsed.TotalSeconds,1))s"
-
+# Always fetch the upstream DIGESTS first; we use it both for cache validation
+# (skip re-download if cached file matches) and for the final integrity check.
 Say "downloading DIGESTS"
 try {
     Invoke-WebRequest -Uri "$stageUrl.DIGESTS" -OutFile $digestFile -UseBasicParsing
 } catch { Fail "couldn't fetch $stageUrl.DIGESTS : $_" }
 OK "got DIGESTS"
+
+# Reuse a cached tarball iff its byte size matches the pointer. (Full hash
+# verification happens unconditionally in section 5 below, so a corrupted
+# cache will fail SHA512 there even after this fast-path.)
+$needDownload = $true
+if (Test-Path $stageFile) {
+    $cachedSize = (Get-Item $stageFile).Length
+    if ($cachedSize -eq [int64]$expectedSize) {
+        $mb = [math]::Round($cachedSize / 1MB, 1)
+        OK "cached tarball matches pointer size ($mb MB) -- skipping download"
+        $needDownload = $false
+    } else {
+        Warn "cached tarball size mismatch -- redownloading"
+    }
+}
+
+if ($needDownload) {
+    Say "downloading stage tarball (~300 MB)"
+    $swDl = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-WebRequest -Uri $stageUrl -OutFile $stageFile -UseBasicParsing
+    $swDl.Stop()
+    $mb = [math]::Round((Get-Item $stageFile).Length / 1MB, 1)
+    $actualSize = (Get-Item $stageFile).Length
+    if ($actualSize -ne [int64]$expectedSize) {
+        Fail "size mismatch: pointer says $expectedSize bytes, got $actualSize"
+    }
+    OK "downloaded $mb MB in $([math]::Round($swDl.Elapsed.TotalSeconds,1))s"
+}
 
 # ---- 5. verify SHA512 ----
 Say "verifying SHA512"
@@ -173,19 +235,21 @@ OK "SHA512 verified"
 
 # ---- 6. wsl import ----
 Say "wsl --import $DistroName (this takes ~15s for the 300 MB stage)"
-$sw.Restart()
+$swImport = [System.Diagnostics.Stopwatch]::StartNew()
 & $WSL --import $DistroName $InstallPath $stageFile --version 2 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "wsl --import failed (rc=$LASTEXITCODE)" }
-$sw.Stop()
-OK "imported in $([math]::Round($sw.Elapsed.TotalSeconds,1))s"
+$swImport.Stop()
+OK "imported in $([math]::Round($swImport.Elapsed.TotalSeconds,1))s"
 
 # ---- 7. first-boot setup inside the distro ----
 Say "writing /etc/wsl.conf, /etc/portage/make.conf, creating user '$Username', emerge-webrsync"
 
-$u  = $Username
-$h  = $Hostname
-$tz = $Timezone
-$mo = $MakeOpts
+$u   = $Username
+$h   = $Hostname
+$tz  = $Timezone
+$mo  = $MakeOpts
+$rpw = $RootPassword
+$upw = $UserPassword
 
 $setupScript = @"
 set -e
@@ -203,12 +267,21 @@ generateHosts=true
 generateResolvConf=true
 
 [interop]
+# enabled=true keeps explorer.exe / code.exe / etc. callable when you
+# explicitly want to cross over to Windows.
 enabled=true
+# but appendWindowsPath=false stops Windows PATH from being unionised
+# into the Linux PATH -- so `kcc` resolves to the Linux install, never
+# to C:\Users\...\kcc.exe.
 appendWindowsPath=false
 
 [automount]
 enabled=true
-options="metadata,umask=22,fmask=11"
+# noexec on /mnt/c blocks executing Windows binaries from inside WSL even
+# if you call them by full path -- prevents accidentally running a stray
+# Windows kcc.exe / etc.exe when you meant the Linux native version.
+# Read + list still work, so cd /mnt/c/... is fine for inspection.
+options="metadata,umask=22,fmask=11,noexec"
 EOF
 
 # /etc/portage/make.conf -- tuned for the host CPU + WSL processor cap
@@ -243,13 +316,21 @@ echo '$h' > /etc/hostname
 ln -sf /usr/share/zoneinfo/$tz /etc/localtime
 echo '$tz' > /etc/timezone
 
-# /var/mail for useradd
-mkdir -p /var/mail
+# The stage3 tarball ships without /var/spool/mail (and Gentoo's useradd
+# defaults to that MAIL_DIR per /etc/login.defs). When useradd -m runs it
+# tries to auto-create the user's mailbox there, prints "Creating mailbox
+# file: No such file or directory" on stderr, and exits rc=0. PowerShell
+# wraps every stderr line as a NativeCommandError, which looks like a
+# hard failure. Pre-create both common mailbox locations.
+mkdir -p /var/spool/mail /var/mail
+chmod 0775 /var/spool/mail /var/mail
 
-# placeholder passwords
-echo 'root:gentoo' | chpasswd
+# Passwords captured interactively on the Windows side (PAM enforces >=8
+# chars). The installer validates length + matching on input, so by the
+# time we get here the values are safe to use directly.
+echo 'root:$rpw' | chpasswd
 useradd -m -G wheel,users,portage -s /bin/bash $u
-echo '${u}:${u}' | chpasswd
+echo "${u}:$upw" | chpasswd
 
 # enable wheel sudo (sudoers ships in stage3 even though sudo isn't installed yet)
 [ -f /etc/sudoers ] && sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
@@ -266,7 +347,11 @@ echo '--- setup done ---'
 "@
 
 $tmpScript = Join-Path $env:TEMP "gentoo-setup-$([Guid]::NewGuid().ToString('N').Substring(0,8)).sh"
-# Set-Content -Encoding UTF8 in PS 5.1 prepends a BOM, which bash sees as a garbage character at the start of the script and fails with "bad interpreter". Using .NET directly to write UTF-8 without BOM.
+# Set-Content -Encoding UTF8 in PS 5.1 prepends a BOM which bash chokes on,
+# and the PowerShell here-string uses Windows CRLF line endings which bash
+# also chokes on (sees `set -e\r` -> `-e\r` as an invalid flag). Normalise
+# both before writing.
+$setupScript = $setupScript -replace "`r`n", "`n"
 [System.IO.File]::WriteAllText($tmpScript, $setupScript, [System.Text.UTF8Encoding]::new($false))
 
 # Convert Windows path -> WSL path via the distro's wslpath
@@ -298,11 +383,11 @@ Write-Host "=========================================" -ForegroundColor Green
 Write-Host "  Distro:    $DistroName"
 Write-Host "  Path:      $InstallPath"
 Write-Host "  Profile:   $StageProfile  (passed via -StageProfile)"
-Write-Host "  User:      $u (password: $u)"
-Write-Host "  Root:      password 'gentoo'"
+Write-Host "  User:      $Username (password you set during install)"
+Write-Host "  Root:      password you set during install"
 Write-Host "  Hostname:  $h"
 Write-Host ""
-Write-Host "  CHANGE THOSE PLACEHOLDER PASSWORDS:" -ForegroundColor Yellow
+Write-Host "  To change passwords later:" -ForegroundColor Yellow
 Write-Host "    wsl -d $DistroName -- passwd"
 Write-Host "    wsl -d $DistroName -u root -- passwd"
 Write-Host ""
